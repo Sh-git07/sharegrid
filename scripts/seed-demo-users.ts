@@ -369,7 +369,15 @@ async function seed() {
   ]
 
   for (const r of resourcesToSeed) {
-    await adminClient.from('resources').upsert(r)
+    const { location_details, ...resourceFields } = r
+    const { error: resErr } = await adminClient.from('resources').upsert(resourceFields)
+    if (resErr) throw resErr
+    if (location_details) {
+      const { error: accErr } = await adminClient
+        .from('resource_access_details')
+        .upsert({ resource_id: r.id, location_details }, { onConflict: 'resource_id' })
+      if (accErr) throw accErr
+    }
   }
   console.log('[OK] Resources seeded')
 

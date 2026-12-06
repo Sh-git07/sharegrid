@@ -5,6 +5,7 @@ import { supabase } from '../lib/supabase'
 import { DemoLoginPanel } from './DemoLoginPanel'
 import { Footer } from './Footer'
 import { Button } from './ui/button'
+import { toast } from 'sonner'
 import {
   Grid,
   Calendar,
@@ -18,6 +19,8 @@ import {
   Bell,
   Check,
   ChevronRight,
+  Menu,
+  X,
 } from 'lucide-react'
 
 interface NotificationItem {
@@ -46,6 +49,13 @@ export function AppShell({ children }: AppShellProps) {
   const [unreadCount, setUnreadCount] = useState(0)
   const [notifications, setNotifications] = useState<NotificationItem[]>([])
   const [showNotifMenu, setShowNotifMenu] = useState(false)
+  const [mobileNavOpen, setMobileNavOpen] = useState(false)
+
+  // Close mobile drawer on route change
+  useEffect(() => {
+    setMobileNavOpen(false)
+    setShowNotifMenu(false)
+  }, [location.pathname])
 
   // Fetch notifications for logged-in user
   useEffect(() => {
@@ -56,12 +66,17 @@ export function AppShell({ children }: AppShellProps) {
     }
 
     const fetchNotifications = async () => {
-      const { data } = await supabase
+      const { data, error } = await supabase
         .from('notifications')
         .select('*')
         .eq('recipient_id', user.id)
         .order('created_at', { ascending: false })
         .limit(10)
+
+      if (error) {
+        console.error('Failed to load notifications:', error.message)
+        return
+      }
 
       if (data) {
         setNotifications(data as NotificationItem[])
@@ -90,7 +105,14 @@ export function AppShell({ children }: AppShellProps) {
 
   const markAllRead = async () => {
     if (!user) return
-    await supabase.from('notifications').update({ is_read: true }).eq('recipient_id', user.id)
+    const { error } = await supabase
+      .from('notifications')
+      .update({ is_read: true })
+      .eq('recipient_id', user.id)
+    if (error) {
+      toast.error(error.message || 'Failed to mark notifications as read')
+      return
+    }
     setNotifications((prev) => prev.map((n) => ({ ...n, is_read: true })))
     setUnreadCount(0)
   }
@@ -100,7 +122,6 @@ export function AppShell({ children }: AppShellProps) {
     navigate('/login')
   }
 
-  // Determine primary active role with deterministic priority
   const primaryRole = roles.includes('ADMIN')
     ? 'ADMIN'
     : roles.includes('MANAGER')
@@ -122,7 +143,6 @@ export function AppShell({ children }: AppShellProps) {
     }
   }
 
-  // Navigation items strictly per role
   const navItems: NavItem[] = [
     { label: 'Marketplace', path: '/resources', icon: Grid },
     { label: 'My Bookings', path: '/bookings', icon: Calendar },
@@ -146,25 +166,105 @@ export function AppShell({ children }: AppShellProps) {
     { label: 'Profile & Safety', path: '/profile', icon: User }
   )
 
-  const isDemoMode = import.meta.env.VITE_DEMO_MODE === 'true'
+  const isDemoMode = import.meta.env.DEV && import.meta.env.VITE_DEMO_MODE === 'true'
   const showSidebar = Boolean(user || isDemoMode)
+
+  const renderSidebarBody = () => (
+    <>
+      <div className="p-4 space-y-4">
+        {/* Active Role Card */}
+        <div className="px-3.5 py-3 rounded-xl bg-navy-50/80 border border-navy-100 h-[68px] flex flex-col justify-between">
+          <div className="flex items-center justify-between">
+            <span className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
+              Active Session
+            </span>
+            <span className="h-2 w-2 rounded-full bg-teal-500 animate-pulse" />
+          </div>
+          <p className="text-xs font-bold text-navy truncate">{formatRoleTitle(primaryRole)}</p>
+          <p className="text-[11px] text-muted-foreground truncate">
+            {profile?.full_name || user?.email || 'Guest / Demo'}
+          </p>
+        </div>
+
+        {/* Mobile/Tablet Demo Switcher inside drawer */}
+        {isDemoMode && (
+          <div className="lg:hidden">
+            <DemoLoginPanel compact />
+          </div>
+        )}
+
+        {/* Navigation Items */}
+        <nav className="space-y-1">
+          {navItems.map((item) => {
+            const Icon = item.icon
+            const active =
+              location.pathname === item.path ||
+              (item.path !== '/' && location.pathname.startsWith(item.path + '/'))
+            return (
+              <Link
+                key={item.path}
+                to={item.path}
+                onClick={() => setMobileNavOpen(false)}
+                className={`h-10 flex items-center justify-between px-3 rounded-lg text-xs font-semibold transition-colors ${
+                  active
+                    ? 'bg-navy text-white shadow-2xs'
+                    : 'text-muted-foreground hover:text-navy hover:bg-navy-50/60'
+                }`}
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <Icon className={`h-4 w-4 shrink-0 ${active ? 'text-teal-300' : 'text-muted-foreground'}`} />
+                  <span className="truncate">{item.label}</span>
+                </div>
+                {active && <ChevronRight className="h-3 w-3 text-teal-300 shrink-0" />}
+              </Link>
+            )
+          })}
+        </nav>
+      </div>
+
+      {/* Sidebar Bottom: Tenant Badge */}
+      <div className="p-4 border-t border-border bg-muted/20 h-16 flex flex-col justify-center">
+        <div className="flex items-center justify-between mb-1">
+          <span className="text-[11px] font-bold text-navy">Tenant</span>
+          <span className="text-[10px] bg-teal-100 text-teal-800 font-semibold px-2 py-0.5 rounded-full">
+            Active
+          </span>
+        </div>
+        <p className="text-[11px] text-muted-foreground truncate">Shikha's Organisation</p>
+      </div>
+    </>
+  )
 
   return (
     <div className="min-h-screen flex flex-col bg-cream" data-testid="app-shell">
-      {/* 2. Top Header: fixed height (h-16), fixed layout (flex items-center justify-between), identical for every role */}
+      {/* Top Header: fixed h-16, responsive slots with no horizontal overflow */}
       <header
         className="sticky top-0 z-40 w-full border-b border-border bg-white/95 backdrop-blur-sm shadow-2xs h-16 shrink-0 flex items-center"
         data-testid="app-header"
       >
-        <div className="w-full px-4 sm:px-8 flex items-center justify-between max-w-7xl mx-auto">
-          {/* Brand - Left slot */}
-          <div className="flex items-center gap-3 shrink-0">
-            <Link to="/" className="flex items-center gap-2 group">
-              <div className="h-9 w-9 rounded-lg bg-navy flex items-center justify-center text-white shadow-xs group-hover:bg-teal-700 transition-colors">
-                <Grid className="h-5 w-5" />
+        <div className="w-full px-3 sm:px-6 lg:px-8 flex items-center justify-between gap-2 max-w-7xl mx-auto min-w-0">
+          {/* Left: Mobile Hamburger + Brand */}
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+            {showSidebar && (
+              <button
+                type="button"
+                onClick={() => setMobileNavOpen((prev) => !prev)}
+                className="md:hidden p-2 -ml-1 rounded-lg text-navy hover:bg-muted/60 transition-colors shrink-0"
+                aria-label="Toggle navigation menu"
+                data-testid="mobile-menu-toggle"
+              >
+                {mobileNavOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
+              </button>
+            )}
+
+            <Link to="/" className="flex items-center gap-2 group min-w-0">
+              <div className="h-8 w-8 sm:h-9 sm:w-9 rounded-lg bg-navy flex items-center justify-center text-white shadow-xs group-hover:bg-teal-700 transition-colors shrink-0">
+                <Grid className="h-4 w-4 sm:h-5 sm:w-5" />
               </div>
-              <div className="flex items-center">
-                <span className="text-xl font-bold tracking-tight text-navy">ShareGrid</span>
+              <div className="flex items-center min-w-0">
+                <span className="text-lg sm:text-xl font-bold tracking-tight text-navy truncate">
+                  ShareGrid
+                </span>
                 <span className="hidden sm:inline-block ml-2 text-[11px] font-medium text-teal-700 bg-teal-50 px-2 py-0.5 rounded-full border border-teal-200 whitespace-nowrap">
                   Shikha's Organisation
                 </span>
@@ -172,26 +272,26 @@ export function AppShell({ children }: AppShellProps) {
             </Link>
           </div>
 
-          {/* Right-side items: Fixed positions for every role. Only label text changes inside fixed-width slot (w-40 truncate) */}
-          <div className="flex items-center gap-3 shrink-0">
+          {/* Right Section: responsive on mobile, fixed slots on desktop */}
+          <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
             {user || isDemoMode ? (
               <>
-                {/* Fixed Demo Switcher Slot */}
-                <div className="shrink-0 min-w-[280px]">
+                {/* Desktop Demo Switcher Slot (collapses into drawer below lg) */}
+                <div className="hidden lg:block shrink-0 min-w-[280px]">
                   <DemoLoginPanel compact />
                 </div>
 
-                {/* Fixed Role Badge Slot (w-40 truncate) */}
-                <div className="w-40 shrink-0 flex items-center justify-end">
+                {/* Role Badge Slot (hidden on < sm, fixed w-40 on md+) */}
+                <div className="hidden sm:flex sm:w-36 md:w-40 shrink-0 items-center justify-end">
                   <span
-                    className="w-40 truncate text-xs font-semibold px-2.5 py-1 rounded-full bg-navy-50 text-navy border border-navy-200 text-center"
+                    className="w-full truncate text-xs font-semibold px-2.5 py-1 rounded-full bg-navy-50 text-navy border border-navy-200 text-center"
                     title={formatRoleTitle(primaryRole)}
                   >
                     {formatRoleTitle(primaryRole)}
                   </span>
                 </div>
 
-                {/* Fixed Notification Bell Slot with Absolute Overlay Badge */}
+                {/* Notification Bell Slot with Absolute Overlay Badge */}
                 <div className="w-9 h-9 shrink-0 relative flex items-center justify-center">
                   <button
                     onClick={() => setShowNotifMenu(!showNotifMenu)}
@@ -207,7 +307,7 @@ export function AppShell({ children }: AppShellProps) {
                   )}
 
                   {showNotifMenu && (
-                    <div className="absolute right-0 top-10 w-80 sm:w-96 rounded-xl border bg-card p-3 shadow-lg z-50 animate-in fade-in-50">
+                    <div className="absolute right-0 top-10 w-[calc(100vw-2rem)] max-w-sm sm:w-96 rounded-xl border bg-card p-3 shadow-lg z-50 animate-in fade-in-50">
                       <div className="flex items-center justify-between pb-2 mb-2 border-b border-border">
                         <span className="text-sm font-semibold text-navy">Notifications</span>
                         {unreadCount > 0 && (
@@ -241,8 +341,8 @@ export function AppShell({ children }: AppShellProps) {
                   )}
                 </div>
 
-                {/* Fixed User Menu Slot with Truncate */}
-                <div className="w-36 shrink-0 flex items-center gap-2 justify-end">
+                {/* User Menu Slot */}
+                <div className="w-10 md:w-36 shrink-0 flex items-center gap-2 justify-end">
                   <Link
                     to="/profile"
                     className="flex items-center gap-2 p-1 rounded-lg hover:bg-muted/60 transition-colors"
@@ -257,29 +357,34 @@ export function AppShell({ children }: AppShellProps) {
                   </Link>
                 </div>
 
-                {/* Fixed Logout Button Slot */}
-                <div className="w-8 h-8 shrink-0 flex items-center justify-center">
-                  <button
-                    onClick={handleLogout}
-                    className="p-1.5 rounded-lg text-muted-foreground hover:text-rose-600 hover:bg-rose-50 transition-colors"
-                    title="Sign Out"
-                  >
-                    <LogOut className="h-4 w-4" />
-                  </button>
-                </div>
+                {/* Logout Button Slot */}
+                {user && (
+                  <div className="w-8 h-8 shrink-0 flex items-center justify-center">
+                    <button
+                      onClick={handleLogout}
+                      className="p-1.5 rounded-lg text-muted-foreground hover:text-rose-600 hover:bg-rose-50 transition-colors"
+                      title="Sign Out"
+                    >
+                      <LogOut className="h-4 w-4" />
+                    </button>
+                  </div>
+                )}
               </>
             ) : (
-              <div className="flex items-center gap-2 shrink-0">
-                <Link to="/resources" className="text-xs font-semibold text-muted-foreground hover:text-navy px-3 py-1.5">
+              <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+                <Link
+                  to="/resources"
+                  className="hidden sm:inline-block text-xs font-semibold text-muted-foreground hover:text-navy px-2.5 py-1.5"
+                >
                   Marketplace
                 </Link>
                 <Link to="/login">
-                  <Button size="sm" variant="outline" className="text-xs">
+                  <Button size="sm" variant="outline" className="text-xs h-8 px-2.5 sm:px-3">
                     Sign In
                   </Button>
                 </Link>
                 <Link to="/register">
-                  <Button size="sm" className="bg-navy hover:bg-navy-800 text-xs">
+                  <Button size="sm" className="bg-navy hover:bg-navy-800 text-xs h-8 px-2.5 sm:px-3">
                     Register
                   </Button>
                 </Link>
@@ -289,69 +394,44 @@ export function AppShell({ children }: AppShellProps) {
         </div>
       </header>
 
+      {/* Mobile Slide-over Drawer (under md) */}
+      {showSidebar && mobileNavOpen && (
+        <div className="fixed inset-0 z-50 md:hidden flex" data-testid="mobile-drawer">
+          <div
+            className="fixed inset-0 bg-black/40 backdrop-blur-[1px]"
+            onClick={() => setMobileNavOpen(false)}
+          />
+          <aside className="relative z-10 w-64 max-w-[85vw] bg-white border-r border-border flex flex-col justify-between h-full overflow-y-auto shadow-xl">
+            <div className="h-16 px-4 border-b border-border flex items-center justify-between shrink-0">
+              <span className="text-sm font-bold text-navy">Navigation</span>
+              <button
+                type="button"
+                onClick={() => setMobileNavOpen(false)}
+                className="p-1.5 rounded-lg text-muted-foreground hover:text-navy"
+                aria-label="Close navigation menu"
+                data-testid="mobile-drawer-close"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="flex-1 flex flex-col justify-between">{renderSidebarBody()}</div>
+          </aside>
+        </div>
+      )}
+
       {/* Main Shell Container */}
       <div className="flex flex-1 min-h-0">
-        {/* 3. Fixed Width Sidebar (w-64 shrink-0), always renders immediately with the same size */}
+        {/* Desktop Sidebar: hidden on mobile, fixed w-64 shrink-0 on md+ */}
         {showSidebar && (
           <aside
-            className="w-64 shrink-0 border-r border-border bg-white flex flex-col justify-between"
+            className="hidden md:flex w-64 shrink-0 border-r border-border bg-white flex-col justify-between"
             data-testid="app-sidebar"
           >
-            <div className="p-4 space-y-4">
-              {/* Active Role Card - Stable Height */}
-              <div className="px-3.5 py-3 rounded-xl bg-navy-50/80 border border-navy-100 h-[68px] flex flex-col justify-between">
-                <div className="flex items-center justify-between">
-                  <span className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
-                    Active Session
-                  </span>
-                  <span className="h-2 w-2 rounded-full bg-teal-500 animate-pulse" />
-                </div>
-                <p className="text-xs font-bold text-navy truncate">{formatRoleTitle(primaryRole)}</p>
-                <p className="text-[11px] text-muted-foreground truncate">{profile?.full_name || user?.email || 'Loading session...'}</p>
-              </div>
-
-              {/* Navigation Items (Role-specific, uniform h-10 height for every role) */}
-              <nav className="space-y-1">
-                {navItems.map((item) => {
-                  const Icon = item.icon
-                  const active =
-                    location.pathname === item.path ||
-                    (item.path !== '/' && location.pathname.startsWith(item.path + '/'))
-                  return (
-                    <Link
-                      key={item.path}
-                      to={item.path}
-                      className={`h-10 flex items-center justify-between px-3 rounded-lg text-xs font-semibold transition-colors ${
-                        active
-                          ? 'bg-navy text-white shadow-2xs'
-                          : 'text-muted-foreground hover:text-navy hover:bg-navy-50/60'
-                      }`}
-                    >
-                      <div className="flex items-center gap-2.5">
-                        <Icon className={`h-4 w-4 ${active ? 'text-teal-300' : 'text-muted-foreground'}`} />
-                        <span>{item.label}</span>
-                      </div>
-                      {active && <ChevronRight className="h-3 w-3 text-teal-300" />}
-                    </Link>
-                  )
-                })}
-              </nav>
-            </div>
-
-            {/* Sidebar Bottom: Tenant Badge - Stable Height */}
-            <div className="p-4 border-t border-border bg-muted/20 h-16 flex flex-col justify-center">
-              <div className="flex items-center justify-between mb-1">
-                <span className="text-[11px] font-bold text-navy">Tenant</span>
-                <span className="text-[10px] bg-teal-100 text-teal-800 font-semibold px-2 py-0.5 rounded-full">
-                  Active
-                </span>
-              </div>
-              <p className="text-[11px] text-muted-foreground truncate">Shikha's Organisation</p>
-            </div>
+            {renderSidebarBody()}
           </aside>
         )}
 
-        {/* Main Content Area (min-w-0 flex-1). Skeletons render ONLY inside the content area. */}
+        {/* Main Content Area (min-w-0 flex-1) */}
         <main className="min-w-0 flex-1 flex flex-col bg-cream" data-testid="app-main">
           <div className="flex-1">
             {loading && !user ? (

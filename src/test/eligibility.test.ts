@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { evaluateEligibility } from '../lib/eligibility'
+import { evaluateEligibility, calculateRolling30DayUsageHours } from '../lib/eligibility'
 
 const mockProfile = {
   id: 'user-123',
@@ -25,7 +25,6 @@ const mockResource = {
   description: 'Prototyping printer',
   resource_type: 'EQUIPMENT' as const,
   location_name: 'FabLab',
-  location_details: 'Secret locker',
   quantity: 1,
   status: 'AVAILABLE' as const,
   is_published: true,
@@ -156,6 +155,72 @@ describe('Eligibility Engine', () => {
     const res = evaluateEligibility(mockProfile, mockResource, [mockRequirement], [verifiedRecord], 26)
     expect(res.eligible).toBe(false)
     expect(res.missing.some((m) => m.type === 'USAGE_CAP')).toBe(true)
+  })
+
+  it('allows booking when existing + requested hours is exactly at the 30-day limit', () => {
+    const verifiedRecord = {
+      id: 'tr-1',
+      user_id: 'user-123',
+      course_name: '3D Printer Safety',
+      course_code: 'SAFE-3D-101',
+      certificate_url: 'user-123/cert.pdf',
+      verification_status: 'VERIFIED' as const,
+      issued_at: new Date().toISOString(),
+      expires_at: new Date(Date.now() + 100 * 24 * 3600 * 1000).toISOString(),
+      reviewer_notes: null,
+      reviewer_id: null,
+      is_demo: false,
+      created_at: null,
+      updated_at: null,
+    }
+
+    // 20 existing + 5 requested = 25 (cap is 25) -> ELIGIBLE
+    const res = evaluateEligibility(mockProfile, mockResource, [mockRequirement], [verifiedRecord], 20, 5)
+    expect(res.eligible).toBe(true)
+    expect(res.missing.some((m) => m.type === 'USAGE_CAP')).toBe(false)
+  })
+
+  it('blocks booking when existing + requested hours is one minute over the 30-day limit', () => {
+    const verifiedRecord = {
+      id: 'tr-1',
+      user_id: 'user-123',
+      course_name: '3D Printer Safety',
+      course_code: 'SAFE-3D-101',
+      certificate_url: 'user-123/cert.pdf',
+      verification_status: 'VERIFIED' as const,
+      issued_at: new Date().toISOString(),
+      expires_at: new Date(Date.now() + 100 * 24 * 3600 * 1000).toISOString(),
+      reviewer_notes: null,
+      reviewer_id: null,
+      is_demo: false,
+      created_at: null,
+      updated_at: null,
+    }
+
+    // 20 existing + 5h 1m requested = 25.0167 > 25 -> INELIGIBLE
+    const oneMinuteOver = 5 + 1 / 60
+    const res = evaluateEligibility(mockProfile, mockResource, [mockRequirement], [verifiedRecord], 20, oneMinuteOver)
+    expect(res.eligible).toBe(false)
+    expect(res.missing.some((m) => m.type === 'USAGE_CAP')).toBe(true)
+  })
+
+  it('excludes cancelled and rejected bookings from 30-day rolling usage hours', () => {
+    const now = new Date()
+    const recentIso = new Date(now.getTime() - 2 * 24 * 3600 * 1000).toISOString()
+    const staleIso = new Date(now.getTime() - 35 * 24 * 3600 * 1000).toISOString()
+
+    const hours = calculateRolling30DayUsageHours(
+      [
+        { duration_hours: 12, is_cancelled: false, booking_status: 'COMPLETED', recorded_at: recentIso },
+        { duration_hours: 8, is_cancelled: false, booking_status: 'APPROVED', recorded_at: recentIso },
+        { duration_hours: 10, is_cancelled: true, booking_status: 'CANCELLED', recorded_at: recentIso },
+        { duration_hours: 6, is_cancelled: false, booking_status: 'REJECTED', recorded_at: recentIso },
+        { duration_hours: 9, is_cancelled: false, booking_status: 'COMPLETED', recorded_at: staleIso },
+      ],
+      now
+    )
+
+    expect(hours).toBe(20)
   })
 })
 

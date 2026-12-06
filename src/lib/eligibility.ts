@@ -14,12 +14,40 @@ export interface EligibilityResult {
   verificationStatus: 'ELIGIBLE' | 'INELIGIBLE'
 }
 
+export interface UsageRecordLike {
+  duration_hours: number | null
+  is_cancelled?: boolean | null
+  recorded_at?: string | null
+  booking_status?: string | null
+}
+
+export function calculateRolling30DayUsageHours(
+  usageRecords: UsageRecordLike[],
+  now = new Date()
+): number {
+  const cutoffMs = now.getTime() - 30 * 24 * 3600 * 1000
+  const total = usageRecords.reduce((sum, rec) => {
+    if (rec.is_cancelled) return sum
+    if (rec.booking_status && ['CANCELLED', 'REJECTED'].includes(rec.booking_status)) {
+      return sum
+    }
+    if (rec.recorded_at) {
+      const ts = new Date(rec.recorded_at).getTime()
+      if (isNaN(ts) || ts < cutoffMs) return sum
+    }
+    return sum + Number(rec.duration_hours || 0)
+  }, 0)
+
+  return Math.round(total * 10000) / 10000
+}
+
 export function evaluateEligibility(
   profile: Profile | null,
   resource: Resource,
   requirements: Requirement[],
   trainingRecords: TrainingRecord[],
-  total30DayHours = 0
+  total30DayHours = 0,
+  requestedHours = 0
 ): EligibilityResult {
   if (!profile) {
     return {
@@ -120,14 +148,15 @@ export function evaluateEligibility(
     }
   }
 
-  // 3. Rolling 30-day usage cap
-  if (resource.max_rolling_hours_30d && total30DayHours >= resource.max_rolling_hours_30d) {
+  // 3. Rolling 30-day usage cap: existing_hours + requested_hours <= max_rolling_hours_30d
+  const projectedHours = Math.round((total30DayHours + Math.max(0, requestedHours)) * 10000) / 10000
+  if (resource.max_rolling_hours_30d && projectedHours > resource.max_rolling_hours_30d) {
     isEligible = false
     missing.push({
       type: 'USAGE_CAP',
-      title: `30-Day Rolling Usage Limit Reached (${total30DayHours}/${resource.max_rolling_hours_30d} hrs)`,
+      title: `30-Day Rolling Usage Limit Exceeded (${projectedHours.toFixed(2)}/${resource.max_rolling_hours_30d} hrs)`,
     })
-    nextSteps.push('Wait for older bookings to clear the 30-day rolling window')
+    nextSteps.push('Wait for older bookings to clear the 30-day rolling window or reduce duration')
   }
 
   return {

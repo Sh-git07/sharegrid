@@ -8,6 +8,7 @@ import { Button } from '../components/ui/button'
 import { Card, CardHeader, CardTitle, CardContent } from '../components/ui/card'
 import { Textarea } from '../components/ui/textarea'
 import { formatDateTime } from '../lib/dates'
+import { toast } from 'sonner'
 import {
   ShieldAlert,
   AlertTriangle,
@@ -61,18 +62,20 @@ export function IncidentDetailPage() {
     setActionLoading(true)
 
     try {
-      await supabase.from('incident_updates').insert({
+      const { error } = await supabase.from('incident_updates').insert({
         incident_id: incident.id,
         author_id: user.id,
         note: newNote.trim(),
         status_from: incident.status,
         status_to: incident.status,
       })
+      if (error) throw error
 
       setNewNote('')
+      toast.success('Incident update added')
       queryClient.invalidateQueries({ queryKey: ['incident_detail', id] })
     } catch (err: any) {
-      alert('Error adding update: ' + err.message)
+      toast.error(err.message || 'Error adding update')
     } finally {
       setActionLoading(false)
     }
@@ -97,29 +100,21 @@ export function IncidentDetailPage() {
 
       if (incErr) throw incErr
 
-      // 2. Add audit update entry
-      await supabase.from('incident_updates').insert({
+      // 2. Add audit update entry (status notification is generated server-side by trigger)
+      const { error: upErr } = await supabase.from('incident_updates').insert({
         incident_id: incident.id,
         author_id: user.id,
         status_from: incident.status,
         status_to: targetStatus,
         note: resolutionNotes.trim() || `Status updated to ${targetStatus}`,
       })
-
-      // 3. Notify reporter
-      await supabase.from('notifications').insert({
-        recipient_id: incident.reporter_id,
-        title: `Incident ${targetStatus}`,
-        message: `Your incident for ${incident.resource?.title} has been updated to ${targetStatus}.`,
-        type: 'INCIDENT_UPDATED',
-        entity_type: 'incident',
-        entity_id: incident.id,
-      })
+      if (upErr) throw upErr
 
       queryClient.invalidateQueries({ queryKey: ['incident_detail', id] })
+      toast.success(`Incident updated to ${targetStatus}`)
       setResolutionNotes('')
     } catch (err: any) {
-      alert('Error updating status: ' + err.message)
+      toast.error(err.message || 'Error updating status')
     } finally {
       setActionLoading(false)
     }

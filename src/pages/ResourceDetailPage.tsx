@@ -10,9 +10,15 @@ import { Card, CardHeader, CardTitle, CardContent, CardFooter } from '../compone
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from '../components/ui/dialog'
 import { Input } from '../components/ui/input'
 import { Textarea } from '../components/ui/textarea'
-import { evaluateEligibility } from '../lib/eligibility'
+import { evaluateEligibility, calculateRolling30DayUsageHours } from '../lib/eligibility'
 import { validateBookingTimes } from '../lib/booking-rules'
 import { formatDurationMinutes, formatDateTime } from '../lib/dates'
+import { toast } from 'sonner'
+import {
+  ALLOWED_DOC_MIME_TYPES,
+  uploadToBucket,
+  validateUploadFile,
+} from '../lib/storage'
 import {
   MapPin,
   Clock,
@@ -48,29 +54,75 @@ export function ResourceDetailPage() {
   const [bookingSuccess, setBookingSuccess] = useState<string | null>(null)
 
   // Training Submission State
-  const [certificateUrl, setCertificateUrl] = useState('')
+  const [certFile, setCertFile] = useState<File | null>(null)
   const [trainingNotes, setTrainingNotes] = useState('')
   const [trainingSubmitting, setTrainingSubmitting] = useState(false)
 
-  // 1. Fetch Resource
+  // 1. Fetch Resource via public_resources view (never exposes private access details or owner emails)
   const { data: resource, isLoading: resourceLoading } = useQuery({
     queryKey: ['resource', id],
     queryFn: async () => {
-      const { data, error } = await supabase
-        .from('resources')
-        .select(`
-          *,
-          category:categories(id, name, slug),
-          images:resource_images(url, is_primary, caption),
-          owner:profiles!resources_owner_id_fkey(full_name, email, department),
-          manager:profiles!resources_manager_id_fkey(full_name, email),
-          requirements:resource_requirements(*)
-        `)
-        .eq('id', id!)
-        .single()
+      const [{ data: pubData, error: pubErr }, { data: imgs }, { data: reqs }] = await Promise.all([
+        supabase.from('public_resources').select('*').eq('id', id!).maybeSingle(),
+        supabase.from('resource_images').select('url, is_primary, caption').eq('resource_id', id!),
+        supabase.from('resource_requirements').select('*').eq('resource_id', id!),
+      ])
 
-      if (error) throw error
-      return data
+      if (pubErr) throw pubErr
+
+      if (pubData) {
+        let managerProfile: { full_name: string | null; department: string | null } | null = null
+        if (pubData.manager_id) {
+          const { data: mgr } = await supabase
+            .from('public_profiles')
+            .select('full_name, department')
+            .eq('id', pubData.manager_id)
+            .maybeSingle()
+          managerProfile = mgr
+        }
+
+        return {
+          ...pubData,
+          category: pubData.category_name
+            ? { id: pubData.category_id, name: pubData.category_name, slug: pubData.category_slug }
+            : null,
+          owner: {
+            full_name: pubData.owner_name,
+            department: pubData.owner_department,
+          },
+          manager: managerProfile,
+          images: imgs || [],
+          requirements: reqs || [],
+        } as any
+      }
+
+      // Fallback for owner/manager/admin viewing an unpublished resource
+      if (user) {
+        const { data, error } = await supabase
+          .from('resources')
+          .select(`
+            *,
+            category:categories(id, name, slug),
+            images:resource_images(url, is_primary, caption),
+            requirements:resource_requirements(*)
+          `)
+          .eq('id', id!)
+          .single()
+
+        if (error) throw error
+        const { data: ownerProf } = await supabase
+          .from('public_profiles')
+          .select('full_name, department')
+          .eq('id', data.owner_id)
+          .maybeSingle()
+
+        return {
+          ...data,
+          owner: ownerProf,
+        } as any
+      }
+
+      throw new Error('Resource not found')
     },
     enabled: !!id,
   })
@@ -90,7 +142,7 @@ export function ResourceDetailPage() {
     enabled: !!user,
   })
 
-  // 3. Fetch User's 30-Day Usage Hours
+  // 3. Fetch User's 30-Day Usage Hours (exclude cancelled/rejected)
   const { data: usageHours = 0 } = useQuery({
     queryKey: ['my_usage_hours', user?.id],
     queryFn: async () => {
@@ -98,80 +150,129 @@ export function ResourceDetailPage() {
       const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString()
       const { data, error } = await supabase
         .from('usage_records')
-        .select('duration_hours')
+        .select('duration_hours, is_cancelled, recorded_at, booking:bookings(status)')
         .eq('user_id', user.id)
         .gte('recorded_at', thirtyDaysAgo)
         .eq('is_cancelled', false)
 
-      if (error) return 0
-      return data ? data.reduce((acc, curr) => acc + Number(curr.duration_hours || 0), 0) : 0
+      if (error) throw error
+      return calculateRolling30DayUsageHours(
+        (data || []).map((row: any) => ({
+          duration_hours: row.duration_hours,
+          is_cancelled: row.is_cancelled,
+          recorded_at: row.recorded_at,
+          booking_status: row.booking?.status || null,
+        }))
+      )
     },
     enabled: !!user,
   })
 
-  // 4. Check if user currently has an active/checked-in booking for this resource (to reveal location details)
-  const { data: hasActiveBooking = false } = useQuery({
-    queryKey: ['has_active_booking', id, user?.id],
+  // 4. Fetch access instructions via RPC only after CHECKED_IN (or directly for owner/manager/admin)
+  const isStaffForResource = Boolean(
+    resource &&
+      user &&
+      (user.id === resource.owner_id || user.id === resource.manager_id || isManager || isAdmin)
+  )
+
+  const { data: accessState } = useQuery({
+    queryKey: ['resource_access_instructions', id, user?.id, isStaffForResource],
     queryFn: async () => {
-      if (!user) return false
-      const { data } = await supabase
+      if (!user || !id) return { unlocked: false, instructions: null as string | null }
+
+      if (isStaffForResource) {
+        const { data } = await supabase
+          .from('resource_access_details')
+          .select('location_details')
+          .eq('resource_id', id)
+          .maybeSingle()
+        return { unlocked: true, instructions: data?.location_details || null }
+      }
+
+      const { data: checkedInBooking } = await supabase
         .from('bookings')
         .select('id')
-        .eq('resource_id', id!)
+        .eq('resource_id', id)
         .eq('requester_id', user.id)
-        .in('status', ['APPROVED', 'CHECKED_IN', 'RETURN_PENDING_INSPECTION'])
+        .eq('status', 'CHECKED_IN')
         .limit(1)
+        .maybeSingle()
 
-      return (data && data.length > 0) || false
+      if (!checkedInBooking) {
+        return { unlocked: false, instructions: null as string | null }
+      }
+
+      const { data: instructions, error } = await supabase.rpc('get_access_instructions', {
+        p_booking_id: checkedInBooking.id,
+      })
+      if (error) {
+        return { unlocked: false, instructions: null as string | null }
+      }
+      return { unlocked: true, instructions: instructions || null }
     },
-    enabled: !!id && !!user,
+    enabled: !!id && !!user && !!resource,
   })
 
-  // Evaluate Eligibility
+  // Compute requested duration when slot times are selected
+  const requestedHours =
+    startTime && endTime
+      ? Math.max(0, (new Date(endTime).getTime() - new Date(startTime).getTime()) / 3600000)
+      : 0
+
+  // Evaluate Eligibility (checks existing_hours + requested_hours <= max_rolling_hours_30d)
   const eligibility = resource
-    ? evaluateEligibility(profile, resource, resource.requirements || [], userTrainingRecords, usageHours)
+    ? evaluateEligibility(
+        profile,
+        resource,
+        resource.requirements || [],
+        userTrainingRecords,
+        usageHours,
+        requestedHours
+      )
     : null
 
-  // Handle Training Submission
+  // Handle Training Submission via Storage upload + SECURITY DEFINER RPC
   const handleTrainingSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!user || !selectedReqForUpload || !resource) return
+    if (!certFile) {
+      toast.error('Please attach your training certificate file (JPEG, PNG, WEBP, or PDF, max 5 MB).')
+      return
+    }
+    const validationErr = validateUploadFile(certFile, ALLOWED_DOC_MIME_TYPES)
+    if (validationErr) {
+      toast.error(validationErr)
+      return
+    }
+
     setTrainingSubmitting(true)
 
     try {
-      const { error } = await supabase.from('training_records').insert({
-        user_id: user.id,
-        course_name: selectedReqForUpload.title,
-        course_code: selectedReqForUpload.training_course_code || 'SAFE-CERT',
-        certificate_url: certificateUrl.trim() || 'https://sharegrid.demo/certs/submitted-evidence.pdf',
-        verification_status: 'PENDING',
-        reviewer_notes: trainingNotes,
-        is_demo: true,
+      const storagePath = await uploadToBucket('verification-docs', user.id, certFile)
+
+      const { error } = await supabase.rpc('submit_training_record', {
+        p_course_name: selectedReqForUpload.title,
+        p_course_code: selectedReqForUpload.training_course_code || 'SAFE-CERT',
+        p_certificate_url: storagePath,
+        p_notes: trainingNotes || undefined,
+        p_resource_id: resource.id,
       })
 
       if (error) throw error
 
-      // Notify managers
-      await supabase.from('notifications').insert({
-        recipient_id: resource.owner_id,
-        title: 'New Training Verification Request',
-        message: `${profile?.full_name || 'Requester'} submitted training evidence for ${selectedReqForUpload.title}`,
-        type: 'VERIFICATION_REQUESTED',
-        entity_type: 'verification',
-      })
-
       queryClient.invalidateQueries({ queryKey: ['my_training_records'] })
+      toast.success('Training evidence uploaded and submitted for verification')
       setTrainingDialogOpen(false)
-      setCertificateUrl('')
+      setCertFile(null)
       setTrainingNotes('')
     } catch (err: any) {
-      alert('Error submitting training: ' + err.message)
+      toast.error(err.message || 'Error submitting training evidence')
     } finally {
       setTrainingSubmitting(false)
     }
   }
 
-  // Handle Booking Creation
+  // Handle Booking Creation via SECURITY DEFINER RPC (server validation + notifications)
   const handleBookingSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     setBookingError(null)
@@ -190,38 +291,23 @@ export function ResourceDetailPage() {
     }
 
     try {
-      const { data: newBooking, error: bookingErr } = await supabase
-        .from('bookings')
-        .insert({
-          resource_id: resource.id,
-          requester_id: user.id,
-          start_time: new Date(startTime).toISOString(),
-          end_time: new Date(endTime).toISOString(),
-          buffer_minutes: resource.buffer_minutes || 15,
-          purpose,
-          status: 'PENDING_APPROVAL',
-          is_demo: true,
-        })
-        .select()
-        .single()
+      const { data: newBooking, error: bookingErr } = await supabase.rpc('create_booking', {
+        p_resource_id: resource.id,
+        p_start_time: new Date(startTime).toISOString(),
+        p_end_time: new Date(endTime).toISOString(),
+        p_purpose: purpose,
+      })
 
       if (bookingErr) throw bookingErr
 
-      // Notify Owner
-      await supabase.from('notifications').insert({
-        recipient_id: resource.owner_id,
-        title: 'New Booking Request',
-        message: `${profile?.full_name || 'A user'} requested to book ${resource.title}.`,
-        type: 'BOOKING_REQUESTED',
-        entity_type: 'booking',
-        entity_id: newBooking.id,
-      })
-
+      const createdId = (newBooking as any)?.id
       queryClient.invalidateQueries({ queryKey: ['my_bookings'] })
       setBookingSuccess('Booking request submitted successfully! Awaiting owner review.')
       setTimeout(() => {
         setBookingDialogOpen(false)
-        navigate(`/bookings/${newBooking.id}`)
+        if (createdId) {
+          navigate(`/bookings/${createdId}`)
+        }
       }, 1500)
     } catch (err: any) {
       setBookingError(err.message || 'Failed to submit booking')
@@ -254,11 +340,7 @@ export function ResourceDetailPage() {
     resource.images?.[0]?.url ||
     'https://images.unsplash.com/photo-1581092160607-ee22621dd758?auto=format&fit=crop&w=1200&q=80'
 
-  const canViewLocationDetails =
-    hasActiveBooking ||
-    isManager ||
-    isAdmin ||
-    (user && (user.id === resource.owner_id || user.id === resource.manager_id))
+  const canViewLocationDetails = Boolean(accessState?.unlocked)
 
   return (
     <div className="container max-w-7xl mx-auto px-4 sm:px-8 py-8 space-y-8">
@@ -364,7 +446,7 @@ export function ResourceDetailPage() {
                   <CheckCircle2 className="h-4 w-4 text-teal-600" /> Precise Access Details
                 </p>
                 <p className="leading-relaxed">
-                  {resource.location_details || 'Please report to the laboratory reception desk.'}
+                  {accessState?.instructions || 'No additional access instructions provided.'}
                 </p>
               </div>
             ) : (
@@ -621,17 +703,30 @@ export function ResourceDetailPage() {
             </div>
 
             <div className="space-y-1">
-              <label className="font-semibold text-navy">Certificate / Evidence Document URL</label>
+              <label className="font-semibold text-navy">
+                Certificate / Evidence File (JPEG, PNG, WEBP, or PDF — max 5 MB)
+              </label>
               <Input
-                type="url"
+                type="file"
                 required
-                placeholder="https://shikhaoorg.edu/certs/my-safety-certificate.pdf"
-                value={certificateUrl}
-                onChange={(e) => setCertificateUrl(e.target.value)}
-                className="h-9 text-xs"
+                accept="image/jpeg,image/png,image/webp,application/pdf"
+                onChange={(e) => {
+                  const file = e.target.files?.[0] || null
+                  if (file) {
+                    const err = validateUploadFile(file, ALLOWED_DOC_MIME_TYPES)
+                    if (err) {
+                      toast.error(err)
+                      e.target.value = ''
+                      setCertFile(null)
+                      return
+                    }
+                  }
+                  setCertFile(file)
+                }}
+                className="h-9 text-xs file:mr-2 file:py-1 file:px-2 file:rounded file:border-0 file:text-xs file:bg-navy-50 file:text-navy"
               />
               <p className="text-[10px] text-muted-foreground">
-                Enter your institutional badge or document link.
+                Uploaded securely to private verification storage.
               </p>
             </div>
 
