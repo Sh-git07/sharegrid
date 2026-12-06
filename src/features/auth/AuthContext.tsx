@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState, useMemo, useRef } from 'react'
+import React, { createContext, useContext, useEffect, useState, useMemo, useRef, useCallback } from 'react'
 import type { User, Session } from '@supabase/supabase-js'
 import { supabase } from '../../lib/supabase'
 import type { Database } from '../../lib/database.types'
@@ -10,6 +10,7 @@ interface AuthContextType {
   session: Session | null
   profile: Profile | null
   roles: string[]
+  rolesError: string | null
   loading: boolean
   isRequester: boolean
   isOwner: boolean
@@ -23,137 +24,215 @@ interface AuthContextType {
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined)
 
-const DEMO_CREDENTIALS: Record<string, { email: string; password: string }> = {
-  requester: { email: 'requester@sharegrid.demo', password: 'RequesterPass123!' },
-  owner: { email: 'owner@sharegrid.demo', password: 'OwnerPass123!' },
-  manager: { email: 'manager@sharegrid.demo', password: 'ManagerPass123!' },
-  admin: { email: 'admin@sharegrid.demo', password: 'AdminPass123!' },
-}
+const IS_DEMO_BUILD = import.meta.env.DEV && import.meta.env.VITE_DEMO_MODE === 'true'
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null)
   const [session, setSession] = useState<Session | null>(null)
   const [profile, setProfile] = useState<Profile | null>(null)
   const [roles, setRoles] = useState<string[]>([])
+  const [rolesError, setRolesError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
+
   const switchingRef = useRef(false)
+  const inFlightFetchRef = useRef<{ key: string; promise: Promise<void> } | null>(null)
+  const completedFetchKeyRef = useRef<string | null>(null)
 
-  const fetchUserData = async (currentUser: User | null) => {
-    if (!currentUser) {
-      setProfile(null)
-      setRoles([])
-      setLoading(false)
-      return
-    }
+  const fetchUserData = useCallback(
+    async (currentUser: User | null, accessToken?: string | null, force = false) => {
+      if (!currentUser) {
+        inFlightFetchRef.current = null
+        completedFetchKeyRef.current = null
+        setProfile(null)
+        setRoles([])
+        setRolesError(null)
+        setLoading(false)
+        return
+      }
 
-    try {
-      // 1. Fetch Profile
-      const { data: prof } = await supabase
-        .from('profiles')
-        .select('*')
-        .eq('id', currentUser.id)
-        .maybeSingle()
+      const fetchKey = `${currentUser.id}:${accessToken || 'session'}`
 
-      // 2. Fetch Roles
-      const { data: userRoles } = await supabase
-        .from('user_roles')
-        .select('role')
-        .eq('user_id', currentUser.id)
+      if (!force) {
+        if (completedFetchKeyRef.current === fetchKey) {
+          setLoading(false)
+          return
+        }
+        if (inFlightFetchRef.current && inFlightFetchRef.current.key === fetchKey) {
+          await inFlightFetchRef.current.promise
+          return
+        }
+      }
 
-      setProfile(prof || null)
-      setRoles(userRoles ? userRoles.map((r) => r.role) : ['REQUESTER'])
-    } catch (err) {
-      console.error('Error fetching user data:', err)
-    } finally {
-      setLoading(false)
-    }
-  }
+      const run = (async () => {
+        try {
+          const [
+            { data: prof, error: profErr },
+            { data: userRoles, error: rolesErr },
+          ] = await Promise.all([
+            supabase.from('profiles').select('*').eq('id', currentUser.id).maybeSingle(),
+            supabase.from('user_roles').select('role').eq('user_id', currentUser.id),
+          ])
+
+          if (profErr) {
+            console.error('Error fetching profile:', profErr.message)
+          } else {
+            setProfile(prof || null)
+          }
+
+          if (rolesErr) {
+            console.error('Error fetching user roles:', rolesErr.message)
+            setRoles([])
+            setRolesError(rolesErr.message)
+          } else {
+            setRoles((userRoles || []).map((r) => r.role))
+            setRolesError(null)
+            if (!profErr) {
+              completedFetchKeyRef.current = fetchKey
+            }
+          }
+        } catch (err: any) {
+          console.error('Error fetching user data:', err)
+          setRoles([])
+          setRolesError(err?.message || 'Failed to load user permissions')
+        } finally {
+          if (inFlightFetchRef.current?.key === fetchKey) {
+            inFlightFetchRef.current = null
+          }
+          setLoading(false)
+        }
+      })()
+
+      inFlightFetchRef.current = { key: fetchKey, promise: run }
+      await run
+    },
+    []
+  )
 
   useEffect(() => {
-    // Initial session
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      setSession(session)
-      setUser(session?.user ?? null)
-      fetchUserData(session?.user ?? null)
+    let active = true
+    let deferredTimer: ReturnType<typeof setTimeout> | null = null
+
+    // Initial session fetch (deduped against INITIAL_SESSION event)
+    supabase.auth.getSession().then(({ data: { session: initialSession }, error }) => {
+      if (!active) return
+      if (error) {
+        console.error('Error reading session:', error.message)
+        setLoading(false)
+        return
+      }
+      setSession(initialSession)
+      setUser(initialSession?.user ?? null)
+      void fetchUserData(initialSession?.user ?? null, initialSession?.access_token)
     })
 
-    // Listen for auth changes
+    // Synchronous listener callback: never await Supabase inside onAuthStateChange
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange(async (event, session) => {
+    } = supabase.auth.onAuthStateChange((event, nextSession) => {
+      if (!active) return
       if (event === 'SIGNED_OUT' && switchingRef.current) {
-        return // Ignore intermediate signed out during demo switch
+        return
       }
-      setSession(session)
-      setUser(session?.user ?? null)
-      await fetchUserData(session?.user ?? null)
+      setSession(nextSession)
+      setUser(nextSession?.user ?? null)
+      const nextUser = nextSession?.user ?? null
+      const nextToken = nextSession?.access_token ?? null
+      if (deferredTimer) clearTimeout(deferredTimer)
+      deferredTimer = setTimeout(() => {
+        if (active) {
+          void fetchUserData(nextUser, nextToken)
+        }
+      }, 0)
     })
 
     return () => {
+      active = false
+      if (deferredTimer) clearTimeout(deferredTimer)
       subscription.unsubscribe()
     }
-  }, [])
+  }, [fetchUserData])
 
-  const signIn = async (email: string, password: string) => {
-    setLoading(true)
-    const { data, error } = await supabase.auth.signInWithPassword({ email, password })
-    if (error) {
-      setLoading(false)
-      return { error }
-    }
-    if (data.session?.user) {
-      setUser(data.session.user)
-      setSession(data.session)
-      await fetchUserData(data.session.user)
-    }
-    return { error: null }
-  }
-
-  const signOut = async () => {
-    setLoading(true)
-    try {
-      await supabase.auth.signOut()
-    } finally {
-      setUser(null)
-      setSession(null)
-      setProfile(null)
-      setRoles([])
-      setLoading(false)
-    }
-  }
-
-  const switchDemoUser = async (role: 'requester' | 'owner' | 'manager' | 'admin') => {
-    switchingRef.current = true
-    setLoading(true)
-    const creds = DEMO_CREDENTIALS[role]
-    if (!creds) {
-      setLoading(false)
-      switchingRef.current = false
-      return
-    }
-    try {
-      await supabase.auth.signOut()
-      const { data, error } = await supabase.auth.signInWithPassword(creds)
+  const signIn = useCallback(
+    async (email: string, password: string) => {
+      setLoading(true)
+      const { data, error } = await supabase.auth.signInWithPassword({ email, password })
       if (error) {
-        console.error('Demo switch error:', error)
-        throw error
+        setLoading(false)
+        return { error }
       }
       if (data.session?.user) {
         setUser(data.session.user)
         setSession(data.session)
-        await fetchUserData(data.session.user)
+        await fetchUserData(data.session.user, data.session.access_token)
+      } else {
+        setLoading(false)
       }
+      return { error: null }
+    },
+    [fetchUserData]
+  )
+
+  const signOut = useCallback(async () => {
+    setLoading(true)
+    try {
+      await supabase.auth.signOut()
     } finally {
-      switchingRef.current = false
+      inFlightFetchRef.current = null
+      completedFetchKeyRef.current = null
+      setUser(null)
+      setSession(null)
+      setProfile(null)
+      setRoles([])
+      setRolesError(null)
       setLoading(false)
     }
-  }
+  }, [])
 
-  const refreshProfile = async () => {
+  const switchDemoUser = useCallback(
+    async (role: 'requester' | 'owner' | 'manager' | 'admin') => {
+      if (!IS_DEMO_BUILD) {
+        throw new Error('Demo role switching is only available in development demo mode.')
+      }
+      const DEMO_CREDENTIALS: Record<string, { email: string; password: string }> = {
+        requester: { email: 'requester@sharegrid.demo', password: 'RequesterPass123!' },
+        owner: { email: 'owner@sharegrid.demo', password: 'OwnerPass123!' },
+        manager: { email: 'manager@sharegrid.demo', password: 'ManagerPass123!' },
+        admin: { email: 'admin@sharegrid.demo', password: 'AdminPass123!' },
+      }
+      switchingRef.current = true
+      setLoading(true)
+      const creds = DEMO_CREDENTIALS[role]
+      if (!creds) {
+        setLoading(false)
+        switchingRef.current = false
+        return
+      }
+      try {
+        await supabase.auth.signOut()
+        completedFetchKeyRef.current = null
+        const { data, error } = await supabase.auth.signInWithPassword(creds)
+        if (error) {
+          console.error('Demo switch error:', error)
+          throw error
+        }
+        if (data.session?.user) {
+          setUser(data.session.user)
+          setSession(data.session)
+          await fetchUserData(data.session.user, data.session.access_token)
+        }
+      } finally {
+        switchingRef.current = false
+        setLoading(false)
+      }
+    },
+    [fetchUserData]
+  )
+
+  const refreshProfile = useCallback(async () => {
     if (user) {
-      await fetchUserData(user)
+      await fetchUserData(user, session?.access_token, true)
     }
-  }
+  }, [fetchUserData, user, session?.access_token])
 
   const isRequester = roles.includes('REQUESTER')
   const isOwner = roles.includes('RESOURCE_OWNER')
@@ -166,6 +245,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       session,
       profile,
       roles,
+      rolesError,
       loading,
       isRequester,
       isOwner,
@@ -176,7 +256,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       switchDemoUser,
       refreshProfile,
     }),
-    [user, session, profile, roles, loading, isRequester, isOwner, isManager, isAdmin]
+    [
+      user,
+      session,
+      profile,
+      roles,
+      rolesError,
+      loading,
+      isRequester,
+      isOwner,
+      isManager,
+      isAdmin,
+      signIn,
+      signOut,
+      switchDemoUser,
+      refreshProfile,
+    ]
   )
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>

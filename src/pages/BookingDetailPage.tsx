@@ -12,6 +12,13 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, Di
 import { Input } from '../components/ui/input'
 import { Textarea } from '../components/ui/textarea'
 import { formatDateTime, formatDurationMinutes } from '../lib/dates'
+import { toast } from 'sonner'
+import {
+  ALLOWED_IMAGE_MIME_TYPES,
+  resolveStorageDisplayUrl,
+  uploadToBucket,
+  validateUploadFile,
+} from '../lib/storage'
 import {
   Calendar,
   Clock,
@@ -27,6 +34,29 @@ import {
   Key,
 } from 'lucide-react'
 
+function SignedConditionImage({ pathOrUrl }: { pathOrUrl: string }) {
+  const { data: resolvedUrl } = useQuery({
+    queryKey: ['signed_condition_photo', pathOrUrl],
+    queryFn: () => resolveStorageDisplayUrl('condition-photos', pathOrUrl, 3600),
+    enabled: Boolean(pathOrUrl),
+    staleTime: 1000 * 60 * 30,
+  })
+
+  if (!resolvedUrl) {
+    return <div className="h-16 w-24 rounded-lg border border-border bg-muted/40 animate-pulse" />
+  }
+
+  return (
+    <a href={resolvedUrl} target="_blank" rel="noreferrer" className="block">
+      <img
+        src={resolvedUrl}
+        alt="Condition proof"
+        className="h-16 w-24 rounded-lg object-cover border border-border hover:opacity-90"
+      />
+    </a>
+  )
+}
+
 export function BookingDetailPage() {
   const { id } = useParams<{ id: string }>()
   const navigate = useNavigate()
@@ -41,13 +71,13 @@ export function BookingDetailPage() {
 
   // Check-In Form
   const [initialNotes, setInitialNotes] = useState('Equipment inspected and ready for operation.')
-  const [initialPhotoUrl, setInitialPhotoUrl] = useState('')
+  const [initialPhotoFile, setInitialPhotoFile] = useState<File | null>(null)
   const [cablesPresent, setCablesPresent] = useState(true)
   const [cleanBed, setCleanBed] = useState(true)
 
   // Return Form
   const [finalNotes, setFinalNotes] = useState('Session concluded. Cleaned bed, stored tool accessories, and powered down.')
-  const [finalPhotoUrl, setFinalPhotoUrl] = useState('')
+  const [finalPhotoFile, setFinalPhotoFile] = useState<File | null>(null)
   const [hasDamage, setHasDamage] = useState(false)
   const [hasMissingItems, setHasMissingItems] = useState(false)
 
@@ -65,20 +95,18 @@ export function BookingDetailPage() {
         .select(`
           *,
           resource:resources(
-            id, title, location_name, location_details, buffer_minutes, deposit_amount, rules,
+            id, title, location_name, buffer_minutes, deposit_amount, rules,
             owner_id, manager_id,
             category:categories(name),
-            images:resource_images(url, is_primary),
-            owner:profiles!resources_owner_id_fkey(full_name, email)
+            images:resource_images(url, is_primary)
           ),
-          requester:profiles!bookings_requester_id_fkey(full_name, email, department),
+          requester:profiles!bookings_requester_id_fkey(full_name, department),
           reports:condition_reports(
             *,
             images:condition_report_images(image_url)
           ),
           decisions:booking_decisions(
-            *,
-            reviewer:profiles(full_name)
+            *
           )
         `)
         .eq('id', id!)
@@ -94,14 +122,38 @@ export function BookingDetailPage() {
   const { data: auditLogs = [] } = useQuery({
     queryKey: ['booking_audit', id],
     queryFn: async () => {
-      const { data } = await supabase
+      const { data, error } = await supabase
         .from('audit_logs')
-        .select('*, actor:profiles(full_name)')
+        .select('*')
         .eq('entity_id', id!)
         .order('created_at', { ascending: true })
+      if (error) throw error
       return data || []
     },
     enabled: !!id,
+  })
+
+  // Fetch access instructions via RPC (strictly CHECKED_IN for requester, or owner/manager/admin)
+  const canFetchAccessInstructions = Boolean(
+    booking &&
+      user &&
+      (booking.status === 'CHECKED_IN' ||
+        user.id === booking.resource?.owner_id ||
+        user.id === booking.resource?.manager_id ||
+        isManager ||
+        isAdmin)
+  )
+
+  const { data: accessInstructions } = useQuery({
+    queryKey: ['booking_access_instructions', id, booking?.status],
+    queryFn: async () => {
+      const { data, error } = await supabase.rpc('get_access_instructions', {
+        p_booking_id: id!,
+      })
+      if (error) return null
+      return data
+    },
+    enabled: !!id && canFetchAccessInstructions,
   })
 
   // Check In Mutation
@@ -111,6 +163,12 @@ export function BookingDetailPage() {
     setActionLoading(true)
 
     try {
+      // Upload photo first if attached
+      let uploadedPath: string | null = null
+      if (initialPhotoFile) {
+        uploadedPath = await uploadToBucket('condition-photos', booking.id, initialPhotoFile)
+      }
+
       // 1. Create Initial Condition Report
       const { data: report, error: repErr } = await supabase
         .from('condition_reports')
@@ -120,19 +178,18 @@ export function BookingDetailPage() {
           phase: 'INITIAL',
           checklist: { cables_present: cablesPresent, clean_bed: cleanBed },
           notes: initialNotes,
-          is_demo: true,
         })
         .select()
         .single()
 
       if (repErr) throw repErr
 
-      // Add photo if provided
-      if (initialPhotoUrl.trim() && report) {
-        await supabase.from('condition_report_images').insert({
+      if (uploadedPath && report) {
+        const { error: imgErr } = await supabase.from('condition_report_images').insert({
           report_id: report.id,
-          image_url: initialPhotoUrl.trim(),
+          image_url: uploadedPath,
         })
+        if (imgErr) throw imgErr
       }
 
       // 2. Call transition_booking to CHECKED_IN
@@ -144,9 +201,12 @@ export function BookingDetailPage() {
       if (transErr) throw transErr
 
       queryClient.invalidateQueries({ queryKey: ['booking_detail', id] })
+      queryClient.invalidateQueries({ queryKey: ['booking_access_instructions', id] })
+      toast.success('Equipment checked in')
+      setInitialPhotoFile(null)
       setCheckInDialogOpen(false)
     } catch (err: any) {
-      alert('Check-in error: ' + err.message)
+      toast.error(err.message || 'Check-in failed')
     } finally {
       setActionLoading(false)
     }
@@ -159,6 +219,11 @@ export function BookingDetailPage() {
     setActionLoading(true)
 
     try {
+      let uploadedPath: string | null = null
+      if (finalPhotoFile) {
+        uploadedPath = await uploadToBucket('condition-photos', booking.id, finalPhotoFile)
+      }
+
       // 1. Create Final Condition Report
       const { data: report, error: repErr } = await supabase
         .from('condition_reports')
@@ -170,19 +235,18 @@ export function BookingDetailPage() {
           notes: finalNotes,
           has_damage: hasDamage,
           has_missing_items: hasMissingItems,
-          is_demo: true,
         })
         .select()
         .single()
 
       if (repErr) throw repErr
 
-      // Add photo if provided
-      if (finalPhotoUrl.trim() && report) {
-        await supabase.from('condition_report_images').insert({
+      if (uploadedPath && report) {
+        const { error: imgErr } = await supabase.from('condition_report_images').insert({
           report_id: report.id,
-          image_url: finalPhotoUrl.trim(),
+          image_url: uploadedPath,
         })
+        if (imgErr) throw imgErr
       }
 
       // 2. Transition booking to RETURN_PENDING_INSPECTION
@@ -194,9 +258,11 @@ export function BookingDetailPage() {
       if (transErr) throw transErr
 
       queryClient.invalidateQueries({ queryKey: ['booking_detail', id] })
+      toast.success('Return submitted for staff inspection')
+      setFinalPhotoFile(null)
       setReturnDialogOpen(false)
     } catch (err: any) {
-      alert('Return error: ' + err.message)
+      toast.error(err.message || 'Return submission failed')
     } finally {
       setActionLoading(false)
     }
@@ -215,8 +281,9 @@ export function BookingDetailPage() {
       if (error) throw error
 
       queryClient.invalidateQueries({ queryKey: ['booking_detail', id] })
+      toast.success('Inspection confirmed and booking completed')
     } catch (err: any) {
-      alert('Error completing booking: ' + err.message)
+      toast.error(err.message || 'Error completing booking')
     } finally {
       setActionLoading(false)
     }
@@ -239,25 +306,28 @@ export function BookingDetailPage() {
           severity: incSeverity,
           description: incDescription,
           status: 'OPEN',
-          is_demo: true,
         })
         .select()
         .single()
 
       if (incErr) throw incErr
 
-      // Transition booking to INCIDENT_REPORTED if not completed
-      await supabase.rpc('transition_booking', {
-        p_booking_id: booking.id,
-        p_target_status: 'INCIDENT_REPORTED',
-        p_notes: `Incident escalated: ${incCategory} (${incSeverity})`,
-      })
+      // Transition booking to INCIDENT_REPORTED when in a transitionable active state
+      if (['CHECKED_IN', 'RETURN_PENDING_INSPECTION', 'OVERDUE'].includes(booking.status)) {
+        const { error: transErr } = await supabase.rpc('transition_booking', {
+          p_booking_id: booking.id,
+          p_target_status: 'INCIDENT_REPORTED',
+          p_notes: `Incident escalated: ${incCategory} (${incSeverity})`,
+        })
+        if (transErr) throw transErr
+      }
 
       queryClient.invalidateQueries({ queryKey: ['booking_detail', id] })
+      toast.success('Incident report filed')
       setIncidentDialogOpen(false)
       navigate(`/incidents/${newInc.id}`)
     } catch (err: any) {
-      alert('Error creating incident: ' + err.message)
+      toast.error(err.message || 'Error creating incident')
     } finally {
       setActionLoading(false)
     }
@@ -275,8 +345,10 @@ export function BookingDetailPage() {
       })
       if (error) throw error
       queryClient.invalidateQueries({ queryKey: ['booking_detail', id] })
+      queryClient.invalidateQueries({ queryKey: ['my_usage_hours'] })
+      toast.success('Reservation cancelled')
     } catch (err: any) {
-      alert('Cancellation error: ' + err.message)
+      toast.error(err.message || 'Cancellation failed')
     }
   }
 
@@ -382,7 +454,9 @@ export function BookingDetailPage() {
     },
   ]
 
-  const showAccessInstructions = ['APPROVED', 'CHECKED_IN', 'RETURN_PENDING_INSPECTION'].includes(booking.status)
+  const showAccessInstructions =
+    booking.status === 'CHECKED_IN' ||
+    (isUserOwnerOrManager && ['APPROVED', 'CHECKED_IN', 'RETURN_PENDING_INSPECTION'].includes(booking.status))
 
   return (
     <div className="container max-w-5xl mx-auto px-4 sm:px-8 py-8 space-y-6">
@@ -524,7 +598,7 @@ export function BookingDetailPage() {
               </CardHeader>
               <CardContent className="text-xs text-teal-950 space-y-2">
                 <p className="leading-relaxed">
-                  {booking.resource?.location_details || 'Please present your student ID card at the lab check-in counter.'}
+                  {accessInstructions || 'No special access instructions provided for this resource.'}
                 </p>
                 <div className="flex items-center gap-2 pt-1 text-[11px] text-teal-800 font-medium">
                   <CheckCircle2 className="h-3.5 w-3.5 text-teal-600" />
@@ -556,17 +630,11 @@ export function BookingDetailPage() {
 
                     <p className="text-foreground leading-relaxed pt-1">{rep.notes}</p>
 
-                    {/* Photos */}
+                    {/* Photos (Signed URLs for private condition-photos bucket) */}
                     {rep.images?.length > 0 && (
-                      <div className="pt-2 flex gap-2">
+                      <div className="pt-2 flex flex-wrap gap-2">
                         {rep.images.map((img: any, idx: number) => (
-                          <a key={idx} href={img.image_url} target="_blank" rel="noreferrer" className="block">
-                            <img
-                              src={img.image_url}
-                              alt="Condition proof"
-                              className="h-16 w-24 rounded-lg object-cover border border-border hover:opacity-90"
-                            />
-                          </a>
+                          <SignedConditionImage key={idx} pathOrUrl={img.image_url} />
                         ))}
                       </div>
                     )}
@@ -657,13 +725,26 @@ export function BookingDetailPage() {
             </div>
 
             <div className="space-y-1">
-              <label className="font-semibold text-navy">Condition Photo URL (Optional)</label>
+              <label className="font-semibold text-navy">
+                Condition Photo (Optional — JPEG, PNG, WEBP, max 5 MB)
+              </label>
               <Input
-                type="url"
-                placeholder="https://images.unsplash.com/... or uploaded photo link"
-                value={initialPhotoUrl}
-                onChange={(e) => setInitialPhotoUrl(e.target.value)}
-                className="h-9 text-xs"
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                onChange={(e) => {
+                  const file = e.target.files?.[0] || null
+                  if (file) {
+                    const err = validateUploadFile(file, ALLOWED_IMAGE_MIME_TYPES)
+                    if (err) {
+                      toast.error(err)
+                      e.target.value = ''
+                      setInitialPhotoFile(null)
+                      return
+                    }
+                  }
+                  setInitialPhotoFile(file)
+                }}
+                className="h-9 text-xs file:mr-2 file:py-1 file:px-2 file:rounded file:border-0 file:text-xs file:bg-navy-50 file:text-navy"
               />
             </div>
 
@@ -724,13 +805,26 @@ export function BookingDetailPage() {
             </div>
 
             <div className="space-y-1">
-              <label className="font-semibold text-navy">Return Photo URL (Optional)</label>
+              <label className="font-semibold text-navy">
+                Return Photo (Optional — JPEG, PNG, WEBP, max 5 MB)
+              </label>
               <Input
-                type="url"
-                placeholder="https://images.unsplash.com/... or uploaded photo link"
-                value={finalPhotoUrl}
-                onChange={(e) => setFinalPhotoUrl(e.target.value)}
-                className="h-9 text-xs"
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                onChange={(e) => {
+                  const file = e.target.files?.[0] || null
+                  if (file) {
+                    const err = validateUploadFile(file, ALLOWED_IMAGE_MIME_TYPES)
+                    if (err) {
+                      toast.error(err)
+                      e.target.value = ''
+                      setFinalPhotoFile(null)
+                      return
+                    }
+                  }
+                  setFinalPhotoFile(file)
+                }}
+                className="h-9 text-xs file:mr-2 file:py-1 file:px-2 file:rounded file:border-0 file:text-xs file:bg-navy-50 file:text-navy"
               />
             </div>
 

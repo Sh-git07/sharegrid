@@ -9,6 +9,13 @@ import { Textarea } from '../components/ui/textarea'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../components/ui/select'
 import { Card, CardHeader, CardTitle, CardDescription, CardContent, CardFooter } from '../components/ui/card'
 import { ArrowLeft, Save, Sparkles, AlertCircle } from 'lucide-react'
+import { toast } from 'sonner'
+import {
+  ALLOWED_IMAGE_MIME_TYPES,
+  resolveStorageDisplayUrl,
+  uploadToBucket,
+  validateUploadFile,
+} from '../lib/storage'
 
 export function ResourceFormPage() {
   const { id } = useParams<{ id: string }>()
@@ -33,7 +40,8 @@ export function ResourceFormPage() {
   const [depositAmount, setDepositAmount] = useState(0)
   const [requiresSupervision, setRequiresSupervision] = useState(false)
   const [status, setStatus] = useState('AVAILABLE')
-  const [imageUrl, setImageUrl] = useState('')
+  const [existingImageUrl, setExistingImageUrl] = useState('')
+  const [imageFile, setImageFile] = useState<File | null>(null)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
 
@@ -41,19 +49,23 @@ export function ResourceFormPage() {
   const { data: categories = [] } = useQuery({
     queryKey: ['categories'],
     queryFn: async () => {
-      const { data } = await supabase.from('categories').select('*').order('name')
+      const { data, error } = await supabase.from('categories').select('*').order('name')
+      if (error) throw error
       return data || []
     },
   })
 
-  // If editing, load resource
+  // If editing, load resource and private access details
   const { data: existingResource } = useQuery({
     queryKey: ['edit_resource', id],
     queryFn: async () => {
       if (!id) return null
-      const { data, error } = await supabase.from('resources').select('*, images:resource_images(*)').eq('id', id).single()
+      const [{ data, error }, { data: access }] = await Promise.all([
+        supabase.from('resources').select('*, images:resource_images(*)').eq('id', id).single(),
+        supabase.from('resource_access_details').select('location_details').eq('resource_id', id).maybeSingle(),
+      ])
       if (error) throw error
-      return data
+      return { ...data, access_details: access }
     },
     enabled: isEditing,
   })
@@ -65,7 +77,7 @@ export function ResourceFormPage() {
       setCategoryId(existingResource.category_id || '')
       setResourceType(existingResource.resource_type)
       setLocationName(existingResource.location_name)
-      setLocationDetails(existingResource.location_details || '')
+      setLocationDetails(existingResource.access_details?.location_details || '')
       setMinDuration(existingResource.min_duration_minutes)
       setMaxDuration(existingResource.max_duration_minutes)
       setBufferMinutes(existingResource.buffer_minutes)
@@ -77,7 +89,7 @@ export function ResourceFormPage() {
       setRequiresSupervision(existingResource.requires_supervision)
       setStatus(existingResource.status)
       const primary = existingResource.images?.find((img: any) => img.is_primary)?.url || existingResource.images?.[0]?.url
-      if (primary) setImageUrl(primary)
+      if (primary) setExistingImageUrl(primary)
     }
   }, [existingResource])
 
@@ -98,7 +110,6 @@ export function ResourceFormPage() {
         category_id: categoryId || null,
         resource_type: resourceType,
         location_name: locationName,
-        location_details: locationDetails,
         min_duration_minutes: Number(minDuration),
         max_duration_minutes: Number(maxDuration),
         buffer_minutes: Number(bufferMinutes),
@@ -124,19 +135,48 @@ export function ResourceFormPage() {
         savedId = data.id
       }
 
-      // If image URL provided, upsert resource image
-      if (imageUrl.trim() && savedId) {
-        await supabase.from('resource_images').upsert({
+      // Store private access details in resource_access_details
+      if (savedId) {
+        const { error: accessErr } = await supabase
+          .from('resource_access_details')
+          .upsert(
+            {
+              resource_id: savedId,
+              location_details: locationDetails.trim() || null,
+              updated_at: new Date().toISOString(),
+            },
+            { onConflict: 'resource_id' }
+          )
+        if (accessErr) throw accessErr
+      }
+
+      // Upload resource image to public bucket scoped to {resource_id}/...
+      if (imageFile && savedId) {
+        const storagePath = await uploadToBucket('resource-images', savedId, imageFile)
+        const publicUrl = await resolveStorageDisplayUrl('resource-images', storagePath)
+
+        const { error: resetPrimaryErr } = await supabase
+          .from('resource_images')
+          .update({ is_primary: false })
+          .eq('resource_id', savedId)
+        if (resetPrimaryErr) throw resetPrimaryErr
+
+        const { error: imgInsertErr } = await supabase.from('resource_images').insert({
           resource_id: savedId,
-          url: imageUrl.trim(),
+          url: publicUrl,
           is_primary: true,
-        }, { onConflict: 'resource_id,url' })
+        })
+        if (imgInsertErr) throw imgInsertErr
       }
 
       queryClient.invalidateQueries({ queryKey: ['resources'] })
+      queryClient.invalidateQueries({ queryKey: ['resource', savedId] })
+      toast.success(isEditing ? 'Resource updated' : 'Resource published')
       navigate(`/resources/${savedId}`)
     } catch (err: any) {
-      setErrorMsg(err.message || 'Failed to save resource')
+      const msg = err.message || 'Failed to save resource'
+      setErrorMsg(msg)
+      toast.error(msg)
     } finally {
       setLoading(false)
     }
@@ -249,14 +289,32 @@ export function ResourceFormPage() {
               </div>
 
               <div className="space-y-1">
-                <label className="font-semibold text-navy">Image URL (Unsplash or direct URL)</label>
+                <label className="font-semibold text-navy">
+                  Equipment Image (JPEG, PNG, WEBP — max 5 MB)
+                </label>
                 <Input
-                  type="url"
-                  placeholder="https://images.unsplash.com/..."
-                  value={imageUrl}
-                  onChange={(e) => setImageUrl(e.target.value)}
-                  className="h-9 text-xs"
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0] || null
+                    if (file) {
+                      const err = validateUploadFile(file, ALLOWED_IMAGE_MIME_TYPES)
+                      if (err) {
+                        toast.error(err)
+                        e.target.value = ''
+                        setImageFile(null)
+                        return
+                      }
+                    }
+                    setImageFile(file)
+                  }}
+                  className="h-9 text-xs file:mr-2 file:py-1 file:px-2 file:rounded file:border-0 file:text-xs file:bg-navy-50 file:text-navy"
                 />
+                {existingImageUrl && !imageFile && (
+                  <p className="text-[10px] text-muted-foreground truncate">
+                    Current primary image preserved unless replaced.
+                  </p>
+                )}
               </div>
             </div>
 

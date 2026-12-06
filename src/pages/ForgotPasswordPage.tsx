@@ -5,6 +5,7 @@ import { Button } from '../components/ui/button'
 import { Input } from '../components/ui/input'
 import { Card, CardHeader, CardTitle, CardDescription, CardContent, CardFooter } from '../components/ui/card'
 import { Grid, Mail, ArrowLeft, CheckCircle2 } from 'lucide-react'
+import { toast } from 'sonner'
 
 export function ForgotPasswordPage() {
   const [email, setEmail] = useState('')
@@ -14,10 +15,14 @@ export function ForgotPasswordPage() {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     setLoading(true)
-    await supabase.auth.resetPasswordForEmail(email, {
+    const { error } = await supabase.auth.resetPasswordForEmail(email, {
       redirectTo: `${window.location.origin}/reset-password`,
     })
     setLoading(false)
+    if (error) {
+      toast.error(error.message || 'Failed to send reset instructions')
+      return
+    }
     setSubmitted(true)
   }
 

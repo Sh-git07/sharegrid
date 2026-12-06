@@ -102,13 +102,14 @@ export function ReviewInboxPage() {
       if (error) throw error
 
       if (actionType === 'WAITLIST') {
-        await supabase.from('waitlist_entries').insert({
+        const { error: wlErr } = await supabase.from('waitlist_entries').insert({
           resource_id: selectedBooking.resource_id,
           requester_id: selectedBooking.requester_id,
           booking_id: selectedBooking.id,
           position: 1,
           status: 'WAITING',
         })
+        if (wlErr) throw wlErr
       }
 
       queryClient.invalidateQueries({ queryKey: ['review_inbox'] })

@@ -13,7 +13,7 @@ export function DemoLoginPanel({ onSuccess, compact = false }: DemoLoginPanelPro
   const [switching, setSwitching] = useState<string | null>(null)
   const navigate = useNavigate()
 
-  const isDemoMode = import.meta.env.VITE_DEMO_MODE === 'true'
+  const isDemoMode = import.meta.env.DEV && import.meta.env.VITE_DEMO_MODE === 'true'
   if (!isDemoMode) return null
 
   const handleSelectRole = async (role: 'requester' | 'owner' | 'manager' | 'admin') => {

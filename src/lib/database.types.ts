@@ -678,6 +678,32 @@ export type Database = {
           },
         ]
       }
+      resource_access_details: {
+        Row: {
+          location_details: string | null
+          resource_id: string
+          updated_at: string | null
+        }
+        Insert: {
+          location_details?: string | null
+          resource_id: string
+          updated_at?: string | null
+        }
+        Update: {
+          location_details?: string | null
+          resource_id?: string
+          updated_at?: string | null
+        }
+        Relationships: [
+          {
+            foreignKeyName: "resource_access_details_resource_id_fkey"
+            columns: ["resource_id"]
+            isOneToOne: true
+            referencedRelation: "resources"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       resource_blackout_periods: {
         Row: {
           created_at: string | null
@@ -823,7 +849,6 @@ export type Database = {
           is_demo: boolean
           is_exclusive: boolean
           is_published: boolean
-          location_details: string | null
           location_name: string
           manager_id: string | null
           max_advance_days: number
@@ -853,7 +878,6 @@ export type Database = {
           is_demo?: boolean
           is_exclusive?: boolean
           is_published?: boolean
-          location_details?: string | null
           location_name: string
           manager_id?: string | null
           max_advance_days?: number
@@ -883,7 +907,6 @@ export type Database = {
           is_demo?: boolean
           is_exclusive?: boolean
           is_published?: boolean
-          location_details?: string | null
           location_name?: string
           manager_id?: string | null
           max_advance_days?: number
@@ -1157,6 +1180,15 @@ export type Database = {
       }
     }
     Views: {
+      public_profiles: {
+        Row: {
+          avatar_url: string | null
+          department: string | null
+          full_name: string | null
+          id: string | null
+        }
+        Relationships: []
+      }
       public_resources: {
         Row: {
           buffer_minutes: number | null
@@ -1164,6 +1196,7 @@ export type Database = {
           category_icon: string | null
           category_id: string | null
           category_name: string | null
+          category_slug: string | null
           created_at: string | null
           deposit_amount: number | null
           description: string | null
@@ -1180,6 +1213,8 @@ export type Database = {
           min_duration_minutes: number | null
           min_notice_hours: number | null
           operating_hours: Json | null
+          owner_avatar_url: string | null
+          owner_department: string | null
           owner_id: string | null
           owner_name: string | null
           quantity: number | null
@@ -1228,13 +1263,45 @@ export type Database = {
         Returns: Json
       }
       check_eligibility: {
-        Args: { p_resource_id: string; p_user_id: string }
+        Args: { p_requested_hours?: number; p_resource_id: string; p_user_id: string }
+        Returns: Json
+      }
+      create_booking: {
+        Args: {
+          p_end_time: string
+          p_notes?: string
+          p_purpose: string
+          p_resource_id: string
+          p_start_time: string
+        }
+        Returns: Json
+      }
+      get_access_instructions: {
+        Args: { p_booking_id: string }
+        Returns: string | null
+      }
+      get_dashboard_stats: {
+        Args: Record<PropertyKey, never>
         Returns: Json
       }
       has_role: { Args: { check_role: string }; Returns: boolean }
       is_resource_manager: { Args: { r_id: string }; Returns: boolean }
       is_resource_owner: { Args: { r_id: string }; Returns: boolean }
       promote_waitlist: { Args: { p_resource_id: string }; Returns: Json }
+      review_training_record: {
+        Args: { p_decision: string; p_notes?: string; p_record_id: string }
+        Returns: Json
+      }
+      submit_training_record: {
+        Args: {
+          p_certificate_url: string
+          p_course_code: string
+          p_course_name: string
+          p_notes?: string
+          p_resource_id?: string
+        }
+        Returns: Json
+      }
       transition_booking: {
         Args: {
           p_booking_id: string

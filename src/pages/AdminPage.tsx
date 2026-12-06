@@ -10,6 +10,8 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, Di
 import { Textarea } from '../components/ui/textarea'
 import { formatDateTime } from '../lib/dates'
 import { PageContainer } from '../components/PageContainer'
+import { toast } from 'sonner'
+import { resolveStorageDisplayUrl } from '../lib/storage'
 import {
   ShieldCheck,
   Users,
@@ -56,8 +58,14 @@ export function AdminPage() {
   const { data: usersList = [] } = useQuery({
     queryKey: ['admin_users_list'],
     queryFn: async () => {
-      const { data: profilesData } = await supabase.from('profiles').select('*').order('full_name')
-      const { data: rolesData } = await supabase.from('user_roles').select('*')
+      const [{ data: profilesData, error: profErr }, { data: rolesData, error: rolesErr }] =
+        await Promise.all([
+          supabase.from('profiles').select('*').order('full_name'),
+          supabase.from('user_roles').select('*'),
+        ])
+
+      if (profErr) throw profErr
+      if (rolesErr) throw rolesErr
 
       return (profilesData || []).map((p: any) => ({
         ...p,
@@ -83,75 +91,56 @@ export function AdminPage() {
     enabled: activeTab === 'audit',
   })
 
-  // 4. Verification Action (Approve / Reject)
+  // 4. Verification Action (Approve / Reject via SECURITY DEFINER RPC)
   const handleVerify = async (decision: 'VERIFIED' | 'REJECTED') => {
     if (!selectedRecord || !user) return
     setActionLoading(true)
 
     try {
-      // 1. Update training record
-      const { error: trainErr } = await supabase
-        .from('training_records')
-        .update({
-          verification_status: decision,
-          reviewer_notes: reviewNotes,
-          reviewer_id: user.id,
-          expires_at: decision === 'VERIFIED' ? new Date(Date.now() + 365 * 24 * 3600 * 1000).toISOString() : null,
-          updated_at: new Date().toISOString(),
-        })
-        .eq('id', selectedRecord.id)
-
-      if (trainErr) throw trainErr
-
-      // 2. Insert into eligibility_reviews
-      await supabase.from('eligibility_reviews').insert({
-        user_id: selectedRecord.user_id,
-        reviewer_id: user.id,
-        training_record_id: selectedRecord.id,
-        decision: decision === 'VERIFIED' ? 'APPROVED' : 'REJECTED',
-        notes: reviewNotes,
+      const { error } = await supabase.rpc('review_training_record', {
+        p_record_id: selectedRecord.id,
+        p_decision: decision,
+        p_notes: reviewNotes,
       })
 
-      // 3. Create notification for user
-      await supabase.from('notifications').insert({
-        recipient_id: selectedRecord.user_id,
-        title: `Training Qualification ${decision === 'VERIFIED' ? 'Approved' : 'Rejected'}`,
-        message: `Your training certificate for ${selectedRecord.course_name} (${selectedRecord.course_code}) was ${decision.toLowerCase()} by lab management.`,
-        type: 'VERIFICATION_RESULT',
-        entity_type: 'verification',
-      })
-
-      // 4. Create audit log
-      await supabase.from('audit_logs').insert({
-        actor_id: user.id,
-        action: 'VERIFY_TRAINING',
-        entity_type: 'training_record',
-        entity_id: selectedRecord.id,
-        explanation: `Manager ${profile?.full_name || 'Staff'} set ${selectedRecord.course_code} status to ${decision}`,
-      })
+      if (error) throw error
 
       queryClient.invalidateQueries({ queryKey: ['admin_verification_queue'] })
       queryClient.invalidateQueries({ queryKey: ['my_training_records'] })
+      toast.success(`Qualification ${decision.toLowerCase()}`)
       setSelectedRecord(null)
     } catch (err: any) {
-      alert('Verification error: ' + err.message)
+      toast.error('Verification error: ' + err.message)
     } finally {
       setActionLoading(false)
     }
   }
 
-  // Demo Reset Action
+  const handleOpenCertificate = async (pathOrUrl: string) => {
+    try {
+      const url = await resolveStorageDisplayUrl('verification-docs', pathOrUrl, 300)
+      window.open(url, '_blank', 'noopener,noreferrer')
+    } catch (err: any) {
+      toast.error(err.message || 'Failed to open certificate document')
+    }
+  }
+
+  // Demo Reset Action (only available in dev demo mode via guarded Edge Function)
+  const isDemoResetEnabled = import.meta.env.DEV && import.meta.env.VITE_DEMO_MODE === 'true'
   const handleResetDemo = async () => {
-    if (!confirm('Reset demo transactions and reload seed state?')) return
+    if (!isDemoResetEnabled) {
+      alert('Demo reset is disabled outside development demo mode.')
+      return
+    }
+    const secret = window.prompt('Enter DEMO_RESET_SECRET to confirm resetting demo-user rows only:')
+    if (!secret) return
     setResettingDemo(true)
     try {
-      // Clear transactional demo rows
-      await supabase.from('incident_updates').delete().neq('id', '00000000-0000-0000-0000-000000000000')
-      await supabase.from('condition_reports').delete().neq('id', '00000000-0000-0000-0000-000000000000')
-      await supabase.from('bookings').delete().neq('id', '00000000-0000-0000-0000-000000000000')
-      await supabase.from('training_records').delete().eq('course_code', 'SAFE-3D-101') // reset 3D printer training so scenario can replay!
-
-      alert('Demo state reset successfully!')
+      const { data, error } = await supabase.functions.invoke('demo-reset', {
+        headers: { 'x-demo-secret': secret },
+      })
+      if (error) throw error
+      alert(data?.message || 'Demo state reset successfully!')
       queryClient.invalidateQueries()
     } catch (err: any) {
       alert('Demo reset error: ' + err.message)
@@ -165,16 +154,18 @@ export function AdminPage() {
       title="Institutional Administration & Queue"
       description="Shikha's Organisation • Safety verification queue, user permissions, and compliance ledger."
       action={
-        <Button
-          onClick={handleResetDemo}
-          disabled={resettingDemo}
-          variant="outline"
-          size="sm"
-          className="text-xs text-navy border-navy-200 hover:bg-navy-50 gap-1.5"
-        >
-          <RotateCcw className={`h-3.5 w-3.5 ${resettingDemo ? 'animate-spin' : ''}`} />
-          {resettingDemo ? 'Resetting...' : 'Reset Demo State'}
-        </Button>
+        isDemoResetEnabled ? (
+          <Button
+            onClick={handleResetDemo}
+            disabled={resettingDemo}
+            variant="outline"
+            size="sm"
+            className="text-xs text-navy border-navy-200 hover:bg-navy-50 gap-1.5"
+          >
+            <RotateCcw className={`h-3.5 w-3.5 ${resettingDemo ? 'animate-spin' : ''}`} />
+            {resettingDemo ? 'Resetting...' : 'Reset Demo State'}
+          </Button>
+        ) : undefined
       }
     >
 
@@ -233,14 +224,13 @@ export function AdminPage() {
                       </p>
                       {rec.certificate_url && (
                         <div className="pt-1">
-                          <a
-                            href={rec.certificate_url}
-                            target="_blank"
-                            rel="noreferrer"
+                          <button
+                            type="button"
+                            onClick={() => handleOpenCertificate(rec.certificate_url)}
                             className="inline-flex items-center gap-1 text-xs text-teal-700 hover:underline font-medium"
                           >
                             <ExternalLink className="h-3.5 w-3.5" /> View Certificate Document
-                          </a>
+                          </button>
                         </div>
                       )}
                     </div>

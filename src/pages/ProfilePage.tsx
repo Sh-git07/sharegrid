@@ -10,6 +10,13 @@ import { Card, CardHeader, CardTitle, CardDescription, CardContent, CardFooter }
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from '../components/ui/dialog'
 import { Textarea } from '../components/ui/textarea'
 import { formatDateTime } from '../lib/dates'
+import { toast } from 'sonner'
+import {
+  ALLOWED_DOC_MIME_TYPES,
+  resolveStorageDisplayUrl,
+  uploadToBucket,
+  validateUploadFile,
+} from '../lib/storage'
 import {
   User,
   ShieldCheck,
@@ -38,8 +45,9 @@ export function ProfilePage() {
   const [uploadOpen, setUploadOpen] = useState(false)
   const [courseName, setCourseName] = useState('')
   const [courseCode, setCourseCode] = useState('')
-  const [certUrl, setCertUrl] = useState('')
+  const [certFile, setCertFile] = useState<File | null>(null)
   const [uploading, setUploading] = useState(false)
+  const [openingDocId, setOpeningDocId] = useState<string | null>(null)
 
   // Fetch training records
   const { data: trainingRecords = [], isLoading: loadingTrainings } = useQuery({
@@ -78,8 +86,9 @@ export function ProfilePage() {
       if (error) throw error
       await refreshProfile()
       setSaveSuccess(true)
+      toast.success('Profile updated')
     } catch (err: any) {
-      alert('Error updating profile: ' + err.message)
+      toast.error(err.message || 'Error updating profile')
     } finally {
       setSaving(false)
     }
@@ -88,28 +97,50 @@ export function ProfilePage() {
   const handleUploadCertificate = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!user) return
+    if (!certFile) {
+      toast.error('Please select a certificate file (JPEG, PNG, WEBP, or PDF, max 5 MB).')
+      return
+    }
+    const validationErr = validateUploadFile(certFile, ALLOWED_DOC_MIME_TYPES)
+    if (validationErr) {
+      toast.error(validationErr)
+      return
+    }
+
     setUploading(true)
 
     try {
-      const { error } = await supabase.from('training_records').insert({
-        user_id: user.id,
-        course_name: courseName,
-        course_code: courseCode.toUpperCase(),
-        certificate_url: certUrl.trim() || 'https://sharegrid.demo/certs/user-evidence.pdf',
-        verification_status: 'PENDING',
-        is_demo: true,
+      const storagePath = await uploadToBucket('verification-docs', user.id, certFile)
+
+      const { error } = await supabase.rpc('submit_training_record', {
+        p_course_name: courseName,
+        p_course_code: courseCode.toUpperCase(),
+        p_certificate_url: storagePath,
       })
 
       if (error) throw error
       queryClient.invalidateQueries({ queryKey: ['my_training_records'] })
+      toast.success('Training evidence submitted for manager verification')
       setUploadOpen(false)
       setCourseName('')
       setCourseCode('')
-      setCertUrl('')
+      setCertFile(null)
     } catch (err: any) {
-      alert('Upload error: ' + err.message)
+      toast.error(err.message || 'Upload failed')
     } finally {
       setUploading(false)
+    }
+  }
+
+  const handleOpenDocument = async (recordId: string, pathOrUrl: string) => {
+    try {
+      setOpeningDocId(recordId)
+      const url = await resolveStorageDisplayUrl('verification-docs', pathOrUrl, 300)
+      window.open(url, '_blank', 'noopener,noreferrer')
+    } catch (err: any) {
+      toast.error(err.message || 'Could not open certificate document')
+    } finally {
+      setOpeningDocId(null)
     }
   }
 
@@ -279,14 +310,15 @@ export function ProfilePage() {
                             : 'No expiry'}
                         </span>
                         {t.certificate_url && (
-                          <a
-                            href={t.certificate_url}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="text-teal-700 hover:underline flex items-center gap-0.5"
+                          <button
+                            type="button"
+                            onClick={() => handleOpenDocument(t.id, t.certificate_url)}
+                            disabled={openingDocId === t.id}
+                            className="text-teal-700 hover:underline flex items-center gap-0.5 disabled:opacity-50"
                           >
-                            <ExternalLink className="h-3 w-3" /> Document
-                          </a>
+                            <ExternalLink className="h-3 w-3" />{' '}
+                            {openingDocId === t.id ? 'Opening...' : 'Document'}
+                          </button>
                         )}
                       </div>
                     </div>
@@ -334,14 +366,27 @@ export function ProfilePage() {
             </div>
 
             <div className="space-y-1">
-              <label className="font-semibold text-navy">Certificate Document URL</label>
+              <label className="font-semibold text-navy">
+                Certificate File (JPEG, PNG, WEBP, or PDF — max 5 MB)
+              </label>
               <Input
-                type="url"
+                type="file"
                 required
-                placeholder="https://shikhaoorg.edu/certs/my-doc.pdf"
-                value={certUrl}
-                onChange={(e) => setCertUrl(e.target.value)}
-                className="h-9 text-xs"
+                accept="image/jpeg,image/png,image/webp,application/pdf"
+                onChange={(e) => {
+                  const file = e.target.files?.[0] || null
+                  if (file) {
+                    const err = validateUploadFile(file, ALLOWED_DOC_MIME_TYPES)
+                    if (err) {
+                      toast.error(err)
+                      e.target.value = ''
+                      setCertFile(null)
+                      return
+                    }
+                  }
+                  setCertFile(file)
+                }}
+                className="h-9 text-xs file:mr-2 file:py-1 file:px-2 file:rounded file:border-0 file:text-xs file:bg-navy-50 file:text-navy"
               />
             </div>
 
